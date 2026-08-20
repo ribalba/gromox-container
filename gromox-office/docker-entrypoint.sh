@@ -14,20 +14,22 @@ if [ -n "${TIMEZONE}" ] && [ -f "/usr/share/zoneinfo/${TIMEZONE}" ]; then
   echo "${TIMEZONE}" > /etc/timezone
 fi
 
-# Use persistent marker directory (on shared /data volume)
+# Markers live on the shared /data volume, alongside the databases they guard.
 MARKER_DIR="/data/.setup-office"
 mkdir -p "${MARKER_DIR}"
 
-# Allow forced reconfiguration via environment variable
+# Allow forced reconfiguration via environment variable. This drops and
+# recreates the databases, so it destroys their contents.
 if [ "${FORCE_RECONFIG}" = "true" ]; then
-  rm -f "${MARKER_DIR}/entry_done"
+  rm -f "${MARKER_DIR}"/*_done
 fi
 
-# Run entrypoint configuration (once)
-if [ ! -f "${MARKER_DIR}/entry_done" ]; then
-  /home/entrypoint.sh
-  touch "${MARKER_DIR}/entry_done"
-fi
+# Run the configuration step on EVERY start. It writes into image-layer paths
+# that no volume covers, so a rebuild resets them while the volumes survive;
+# gating this on a volume-backed marker left the services pointing at config
+# files that no longer existed. entrypoint.sh is idempotent now -- the
+# destructive database steps inside it carry their own markers.
+/home/entrypoint.sh
 
 # ── SSL certificate config ────────────────────────────────────────
 # Create nginx SSL config pointing to shared cert volume
@@ -51,5 +53,13 @@ done
 if [ "$ENABLE_FILES" = "true" ]; then
   echo "*/5 * * * * grofiles /usr/bin/php -f /usr/share/grommunio-files/cron.php" > /etc/cron.d/grommunio-files
 fi
+
+# ── Runtime directories ───────────────────────────────────────────
+# /run is a fresh tmpfs on every container start, so the per-service socket
+# directories (/run/php-fpm, /run/gromox, ...) are gone. On a systemd host
+# these are recreated by systemd-tmpfiles; without them php-fpm and friends
+# fail to bind their sockets. The packages ship the correct owner/mode
+# declarations under /usr/lib/tmpfiles.d, so just replay them here.
+systemd-tmpfiles --create 2>/dev/null || true
 
 exec /usr/local/bin/supervisord -n -c /etc/supervisord.conf

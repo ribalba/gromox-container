@@ -40,6 +40,12 @@ memory_check
 # shellcheck source=common/repo
 INSTALLVALUE="core, chat"
 
+# Markers for the steps that must NOT be repeated because they destroy or
+# generate persistent state. Lives on the gromox_config volume, so it shares
+# the lifetime of the databases it guards rather than that of the image.
+ONETIME_DIR="/etc/gromox/.setup"
+mkdir -p "${ONETIME_DIR}"
+
 X500_FILE="/etc/gromox/.x500_org"
 if [ -n "${X500}" ]; then
   echo "${X500}" > "${X500_FILE}"
@@ -53,7 +59,13 @@ fi
 . "/home/common/ssl_setup"
 mkdir -p /etc/grommunio-common/ssl
 RETCMD=1
-if [ "${SSL_INSTALL_TYPE}" = "0" ]; then
+# ${SSL_BUNDLE_T} lives on the cert_data volume. Issue a certificate only when
+# there isn't one yet: this script runs on every container start, and reissuing
+# each time would hand out a new self-signed identity on every restart and, for
+# SSL_INSTALL_TYPE=2, burn Let's Encrypt rate limits.
+if [ -s "${SSL_BUNDLE_T}" ] && [ -s "${SSL_KEY_T}" ]; then
+  echo "TLS certificate already present, keeping it."
+elif [ "${SSL_INSTALL_TYPE}" = "0" ]; then
   clear
   if ! selfcert; then
   touch ssle
@@ -88,8 +100,17 @@ echo "{ \"mailWebAddress\": \"https://${FQDN}/web\", \"rspamdWebAddress\": \"htt
 
 if [[ $INSTALLVALUE == *"chat"* ]] ; then
 
+  # Destructive: wipes chat history. Only on a chat database that has never
+  # been initialised, so that re-running this script (every container start)
+  # regenerates config without touching data. ${ONETIME_DIR} is on a volume,
+  # so the marker shares the chat database's lifetime.
+  if [ ! -f "${ONETIME_DIR}/chat_db_done" ]; then
     echo "drop database if exists ${CHAT_MYSQL_DB}; \
           create database ${CHAT_MYSQL_DB};" | mysql -h"${CHAT_MYSQL_HOST}" -u"${CHAT_MYSQL_USER}" -p"${CHAT_MYSQL_PASS}" "${CHAT_MYSQL_DB}" >/dev/null 2>&1
+    CHAT_DB_FRESH=1
+  else
+    CHAT_DB_FRESH=0
+  fi
 
   CHAT_DB_CON="${CHAT_MYSQL_USER}:${CHAT_MYSQL_PASS}@tcp\(${CHAT_MYSQL_HOST}:3306\)\/${CHAT_MYSQL_DB}?charset=utf8mb4,utf8\&readTimeout=30s\&writeTimeout=30s"
   sed -i 's#^.*"DataSource":.*#        "DataSource": "'${CHAT_DB_CON}'",#g' "${CHAT_CONFIG}"
@@ -100,24 +121,34 @@ if [[ $INSTALLVALUE == *"chat"* ]] ; then
   chown -R grochat:grochat "/etc/grommunio-chat/" "/usr/share/grommunio-chat/logs" "/usr/share/grommunio-chat/config" "/var/log/grommunio-chat" "/var/lib/grommunio-chat/"
   chmod 644 ${CHAT_CONFIG}
 
-  # Temporarily start chat in background for admin user creation
-  su -s /bin/bash -c "/usr/bin/grommunio-chat --config ${CHAT_CONFIG}" grochat &
-  CHAT_PID=$!
+  # Create the chat admin, but only on a freshly initialised database -- on
+  # every later start the user already exists and the 60s socket wait below
+  # would just be dead time.
+  if [ "${CHAT_DB_FRESH}" = "1" ]; then
+    # Temporarily start chat in background for admin user creation.
+    # grommunio-chat resolves its config, i18n and templates relative to the
+    # working directory; started from / it prints its usage text and exits,
+    # the socket never appears, and the admin user is never created.
+    su -s /bin/bash -c "cd /usr/share/grommunio-chat && exec /usr/bin/grommunio-chat --config ${CHAT_CONFIG}" grochat &
+    CHAT_PID=$!
 
-  # Wait for the grommunio-chat unix socket
-  for n in $(seq 1 20) ; do
-    [ -e "/var/tmp/grommunio-chat_local.socket" ] && break
-    sleep 3
-  done
+    # Wait for the grommunio-chat unix socket
+    for n in $(seq 1 20) ; do
+      [ -e "/var/tmp/grommunio-chat_local.socket" ] && break
+      sleep 3
+    done
 
-  pushd /usr/share/grommunio-chat/ || return
-    MMCTL_LOCAL_SOCKET_PATH=/var/tmp/grommunio-chat_local.socket bin/grommunio-chat-ctl --local user create --email admin@localhost --username admin --password "${CHAT_ADMIN_PASS}" --system-admin >>"${LOGFILE}" 2>&1
-  popd || return
+    pushd /usr/share/grommunio-chat/ || return
+      MMCTL_LOCAL_SOCKET_PATH=/var/tmp/grommunio-chat_local.socket bin/grommunio-chat-ctl --local user create --email admin@localhost --username admin --password "${CHAT_ADMIN_PASS}" --system-admin >>"${LOGFILE}" 2>&1
+    popd || return
 
-  # Stop temporary chat instance
-  kill $CHAT_PID 2>/dev/null || true
-  wait $CHAT_PID 2>/dev/null || true
-  rm -f /var/tmp/grommunio-chat_local.socket
+    # Stop temporary chat instance
+    kill $CHAT_PID 2>/dev/null || true
+    wait $CHAT_PID 2>/dev/null || true
+    rm -f /var/tmp/grommunio-chat_local.socket
+
+    touch "${ONETIME_DIR}/chat_db_done"
+  fi
 
   generate_admin_chat_conf "/etc/grommunio-admin-api/conf.d/chat.yaml"
 
@@ -146,7 +177,7 @@ setconf /etc/gromox/http.cfg host_id ${FQDN}
 
 setconf /etc/gromox/smtp.cfg listen_port 24
 
-cp /etc/pam.d/smtp /etc/pam.d/smtp.save
+[ -f /etc/pam.d/smtp ] && cp /etc/pam.d/smtp /etc/pam.d/smtp.save
 cp /home/config/smtp /etc/pam.d/smtp
 
 echo "# Do not delete this file unless you know what you do!" > /etc/grommunio-common/setup_done
@@ -176,7 +207,7 @@ setconf /etc/gromox/pop3.cfg pop3_private_key_path "${SSL_KEY_T}"
 setconf /etc/gromox/pop3.cfg tls_min_proto tls1.2
 
 cp /home/config/certificate.conf /etc/grommunio-common/nginx/ssl_certificate.conf
-ln -s /etc/grommunio-common/nginx/ssl_certificate.conf /etc/grommunio-admin-common/nginx-ssl.conf
+ln -sf /etc/grommunio-common/nginx/ssl_certificate.conf /etc/grommunio-admin-common/nginx-ssl.conf
 chown gromox:gromox /etc/grommunio-common/ssl/*
 
 # Make the folder writable for grodav

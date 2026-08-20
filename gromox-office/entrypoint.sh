@@ -40,6 +40,12 @@ memory_check
 # shellcheck source=common/repo
 INSTALLVALUE="files, office"
 
+# Markers for the steps that must NOT be repeated because they destroy
+# persistent state. Lives on the opensuse_data volume, so a marker shares the lifetime
+# of the database it guards rather than that of the image.
+ONETIME_DIR="/data/.setup-office"
+mkdir -p "${ONETIME_DIR}"
+
 X500="i$(printf "%llx" "$(date +%s)")"
 
 . "/home/common/ssl_setup"
@@ -66,10 +72,19 @@ fi
 
 if [[ $ENABLE_FILES = true ]] ; then
 
+  sed -i -e 's/memory_limit = 128M/memory_limit = 512M/' /etc/php8/cli/php.ini
+
+  # config.php is written by `occ maintenance:install` and carries the
+  # instanceid, secret and passwordsalt that must match the files database.
+  # It sits on the image layer, so a rebuild removes it while the database
+  # volume survives -- Files would then start against a database it can no
+  # longer read. The package ships no config.php, so its absence is an exact
+  # "not installed yet" signal; when it is missing, recreate the database
+  # alongside it so the two stay in step.
+  if [ ! -s /usr/share/grommunio-files/config/config.php ] ; then
+
     echo "drop database if exists ${FILES_MYSQL_DB}; \
           create database ${FILES_MYSQL_DB};" | mysql -h"${FILES_MYSQL_HOST}" -u"${FILES_MYSQL_USER}" -p"${FILES_MYSQL_PASS}" "${FILES_MYSQL_DB}" >/dev/null 2>&1
-
-    sed -i -e 's/memory_limit = 128M/memory_limit = 512M/' /etc/php8/cli/php.ini
 
     cp /home/config/config.php /usr/share/grommunio-files/config/config.php
 
@@ -101,17 +116,27 @@ if [[ $ENABLE_FILES = true ]] ; then
     sudo -u grofiles ./occ -q -n config:system:set mail_smtpport --value='25' >>"${LOGFILE}" 2>&1
   popd || return
 
+  fi
+
 #  jq '.fileWebAddress |= "https://'${FQDN}'/files"' /tmp/config.json > /tmp/config-new.json
 #  mv /tmp/config-new.json /tmp/config.json
 fi
 
 if [[ $ENABLE_OFFICE = true ]] ; then
 
+  # Destructive: drops the office database. Gated on a marker on the
+  # opensuse_data volume so it shares the database's lifetime. The config
+  # regeneration below it writes to image-layer paths that a rebuild resets,
+  # so that part has to run on every container start.
+  if [ ! -f "${ONETIME_DIR}/office_db_done" ]; then
     echo "drop database if exists ${OFFICE_MYSQL_DB}; \
           create database ${OFFICE_MYSQL_DB};" | mysql -h"${OFFICE_MYSQL_HOST}" -u"${OFFICE_MYSQL_USER}" -p"${OFFICE_MYSQL_PASS}" "${OFFICE_MYSQL_DB}" >/dev/null 2>&1
 
-  sed -i -e "/^CREATE DATABASE/d" -e "/^USE/d" /usr/libexec/grommunio-office/server/schema/mysql/createdb.sql
-  mysql -h"${OFFICE_MYSQL_HOST}" -u"${OFFICE_MYSQL_USER}" -p"${OFFICE_MYSQL_PASS}" "${OFFICE_MYSQL_DB}" < /usr/libexec/grommunio-office/server/schema/mysql/createdb.sql
+    sed -i -e "/^CREATE DATABASE/d" -e "/^USE/d" /usr/libexec/grommunio-office/server/schema/mysql/createdb.sql
+    mysql -h"${OFFICE_MYSQL_HOST}" -u"${OFFICE_MYSQL_USER}" -p"${OFFICE_MYSQL_PASS}" "${OFFICE_MYSQL_DB}" < /usr/libexec/grommunio-office/server/schema/mysql/createdb.sql
+
+    touch "${ONETIME_DIR}/office_db_done"
+  fi
 
   jq '.services.CoAuthoring.sql.dbHost |= "'${OFFICE_MYSQL_HOST}'" | .services.CoAuthoring.sql.dbName |= "'${OFFICE_MYSQL_DB}'" | .services.CoAuthoring.sql.dbUser |= "'${OFFICE_MYSQL_USER}'" | .services.CoAuthoring.sql.dbPass |= "'${OFFICE_MYSQL_PASS}'"' /etc/grommunio-office/default.json > /tmp/default.json
   mv /tmp/default.json /etc/grommunio-office/default.json

@@ -306,16 +306,41 @@ docker exec gromox-core tail -f /var/log/supervisor-nginx.log
 
 ### Reconfiguring after var.env changes
 
-The setup scripts only run once (on first start). To re-run them after changing `var.env`:
+Configuration is regenerated on **every** container start, so most `var.env`
+changes only need a restart:
 
 ```bash
-# Option 1: Set FORCE_RECONFIG in var.env and restart
-echo "FORCE_RECONFIG=true" >> variables_data/var.env
 docker compose restart gromox-core
+```
 
-# Option 2: Delete marker files manually
-docker exec gromox-core rm -f /etc/gromox/.setup/entry_done /etc/gromox/.setup/db_done
-docker compose restart gromox-core
+This is also why `docker compose up --build` is safe: the setup scripts write
+into image-layer paths such as `/etc/grommunio-admin-common`, which a rebuild
+resets, so they have to run again every time.
+
+The steps that would destroy data — dropping and recreating the gromox, chat,
+archive, office and files databases — are gated separately on marker files that
+live on volumes, alongside the databases they guard:
+
+| Marker | Container | Guards |
+| --- | --- | --- |
+| `/etc/gromox/.setup/db_done` | gromox-core | gromox database |
+| `/etc/gromox/.setup/chat_db_done` | gromox-core | chat database and its admin user |
+| `/data/.setup-archive/archive_db_done` | gromox-archive | archive database |
+| `/data/.setup-office/office_db_done` | gromox-office | office database |
+
+Files is the exception: it keys off the presence of
+`/usr/share/grommunio-files/config/config.php`, which carries the `instanceid`,
+`secret` and `passwordsalt` that must match its database, so the two are always
+recreated together.
+
+To wipe that state and reinitialise from scratch:
+
+```bash
+# Destructive: drops and recreates the databases
+echo "FORCE_RECONFIG=true" >> variables_data/var.env
+docker compose restart gromox-core gromox-archive gromox-office
+# then remove the line again, or every restart will wipe the databases
+sed -i '/^FORCE_RECONFIG=true$/d' variables_data/var.env
 ```
 
 > **Warning**: Reconfiguration re-runs the full setup, which may drop and recreate optional databases (chat, files, office, archive). Only core gromox database is preserved (it checks for existing tables).

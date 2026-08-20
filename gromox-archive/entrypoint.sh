@@ -38,6 +38,12 @@ memory_check
 # Set repository credentials directly
 INSTALLVALUE="archive"
 
+# Markers for the steps that must NOT be repeated because they destroy
+# persistent state. Lives on the opensuse_data volume, so a marker shares the lifetime
+# of the database it guards rather than that of the image.
+ONETIME_DIR="/data/.setup-archive"
+mkdir -p "${ONETIME_DIR}"
+
 X500_FILE="/etc/gromox/.x500_org"
 if [ -n "${X500}" ]; then
   echo "${X500}" > "${X500_FILE}"
@@ -73,14 +79,29 @@ cp /home/config/certificate.conf /etc/grommunio-common/nginx/ssl_certificate.con
 
 if [[ $INSTALLVALUE == *"archive"* ]] ; then
 
+  # Destructive: wipes the archive. Gated on a marker that lives on the
+  # opensuse_data volume, so it shares the lifetime of the archive database.
+  # Everything below the guard is plain config regeneration and runs on every
+  # container start, because it writes to image-layer paths
+  # (/etc/grommunio-archive, /etc/sphinx) that a rebuild resets.
+  if [ ! -f "${ONETIME_DIR}/archive_db_done" ]; then
     echo "drop database if exists ${ARCHIVE_MYSQL_DB}; \
           create database ${ARCHIVE_MYSQL_DB};" | mysql -h"${ARCHIVE_MYSQL_HOST}" -u"${ARCHIVE_MYSQL_USER}" -p"${ARCHIVE_MYSQL_PASS}" "${ARCHIVE_MYSQL_DB}" >/dev/null 2>&1
 
-  mysql -h"${ARCHIVE_MYSQL_HOST}" -u"${ARCHIVE_MYSQL_USER}" -p"${ARCHIVE_MYSQL_PASS}" "${ARCHIVE_MYSQL_DB}" < /usr/share/grommunio-archive/db-mysql.sql
+    mysql -h"${ARCHIVE_MYSQL_HOST}" -u"${ARCHIVE_MYSQL_USER}" -p"${ARCHIVE_MYSQL_PASS}" "${ARCHIVE_MYSQL_DB}" < /usr/share/grommunio-archive/db-mysql.sql
+
+    touch "${ONETIME_DIR}/archive_db_done"
+  fi
 
   sed -e "s#MYHOSTNAME#${FQDN}#g" -e "s#MYSMTP#${DOMAIN}#g" -e "s/MYSQL_HOSTNAME/${ARCHIVE_MYSQL_HOST}/" -e "s/MYSQL_DATABASE/${ARCHIVE_MYSQL_DB}/" -e "s/MYSQL_PASSWORD/${ARCHIVE_MYSQL_PASS}/" -e "s/MYSQL_USERNAME/${ARCHIVE_MYSQL_USER}/" /etc/grommunio-archive/config-site.dist.php > /etc/grommunio-archive/config-site.php
 
-  mv /etc/grommunio-archive/grommunio-archive.conf.dist /etc/grommunio-archive/grommunio-archive.conf
+  # --preserve keeps the .dist file's root:groarchive 0640; a plain cp would
+  # create it root:root 0640 and piler, which runs as groarchive, could not
+  # read its own config.
+  [ -f /etc/grommunio-archive/grommunio-archive.conf.dist ] && \
+    cp -f --preserve=mode,ownership \
+      /etc/grommunio-archive/grommunio-archive.conf.dist \
+      /etc/grommunio-archive/grommunio-archive.conf
   setconf /etc/grommunio-archive/grommunio-archive.conf mysqluser "${ARCHIVE_MYSQL_USER}" 0
   setconf /etc/grommunio-archive/grommunio-archive.conf mysqlpwd "${ARCHIVE_MYSQL_PASS}" 0
   setconf /etc/grommunio-archive/grommunio-archive.conf mysqldb "${ARCHIVE_MYSQL_DB}" 0
@@ -95,7 +116,9 @@ if [[ $INSTALLVALUE == *"archive"* ]] ; then
   chmod 775 /var/lib/grommunio-archive/sphinx/
   sudo -u groarchive indexer --all
 
-  < /dev/urandom head -c 56 > /etc/grommunio-archive/grommunio-archive.key
+  if [ ! -s /etc/grommunio-archive/grommunio-archive.key ]; then
+    < /dev/urandom head -c 56 > /etc/grommunio-archive/grommunio-archive.key
+  fi
 
 fi
 setup_done

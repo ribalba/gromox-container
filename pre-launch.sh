@@ -1,11 +1,14 @@
 #!/bin/bash
+set -euo pipefail
 
-docker volume rm variables_data
+# docker-compose.yml declares variables_data and gromox_letsencrypt as bind
+# mounts under ${PWD}. Docker will not create these host directories itself,
+# so the mount fails with "no such file or directory" if they are missing.
 
-docker volume create variables_data
+cd "$(dirname "$0")"
 
-docker run --name populate-volume -d -v variables_data:/home/vars busybox sleep 3600
+mkdir -p variables_data gromox_letsencrypt
 
-docker cp var.env populate-volume:/home/vars
+cp var.env variables_data/var.env
 
-docker rm -f populate-volume
+echo "Prepared variables_data/var.env and gromox_letsencrypt/"

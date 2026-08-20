@@ -14,13 +14,15 @@ if [ -n "${TIMEZONE}" ] && [ -f "/usr/share/zoneinfo/${TIMEZONE}" ]; then
   echo "${TIMEZONE}" > /etc/timezone
 fi
 
-# Use persistent marker directory (survives restarts with volumes)
+# /etc/gromox is the gromox_config volume, so markers placed here share the
+# lifetime of the databases they guard rather than that of the image.
 MARKER_DIR="/etc/gromox/.setup"
 mkdir -p "${MARKER_DIR}"
 
-# Allow forced reconfiguration via environment variable
+# Allow forced reconfiguration via environment variable. This drops and
+# recreates the databases, so it destroys mail, chat and admin state.
 if [ "${FORCE_RECONFIG}" = "true" ]; then
-  rm -f "${MARKER_DIR}/db_done" "${MARKER_DIR}/entry_done"
+  rm -f "${MARKER_DIR}"/*_done
 fi
 
 # Wait for database to be reachable
@@ -37,11 +39,16 @@ if [ ! -f "${MARKER_DIR}/db_done" ]; then
   touch "${MARKER_DIR}/db_done"
 fi
 
-# Run entrypoint configuration (once)
-if [ ! -f "${MARKER_DIR}/entry_done" ]; then
-  /home/entrypoint.sh
-  touch "${MARKER_DIR}/entry_done"
-fi
+# Run the configuration step on EVERY start.
+#
+# It writes into image-layer paths that are not on any volume -- notably
+# /etc/grommunio-admin-common (nginx-ssl.conf, config.json, nginx.d/) and
+# /etc/grommunio-common/nginx. A rebuild resets those while the volumes
+# survive, so gating this on a volume-backed marker used to leave nginx
+# pointing at config files that no longer existed. entrypoint.sh is idempotent
+# now: the destructive database steps inside it carry their own markers under
+# ${MARKER_DIR}, everything else is safe to repeat.
+/home/entrypoint.sh
 
 # ── Port remapping ─────────────────────────────────────────────────
 # Remap nginx to listen on high ports (>1024) so no privileges needed.
@@ -110,5 +117,14 @@ DEPLOY
   # fire only when at least one certificate is due.
   echo "0 */12 * * * root certbot renew --quiet --standalone --http-01-port 8080 --pre-hook 'supervisorctl stop nginx' --deploy-hook /usr/local/bin/grommunio-cert-deploy --post-hook 'supervisorctl start nginx'" > /etc/cron.d/certbot-renew
 fi
+
+# ── Runtime directories ───────────────────────────────────────────
+# /run is a fresh tmpfs on every container start, so the per-service socket
+# directories (/run/gromox, /run/grommunio, /run/php-fpm, ...) are gone. On a
+# systemd host these are recreated by systemd-tmpfiles; without them php-fpm,
+# uwsgi, zcore and delivery all fail to bind their sockets. The packages ship
+# the correct owner/mode declarations under /usr/lib/tmpfiles.d, so just
+# replay them here.
+systemd-tmpfiles --create 2>/dev/null || true
 
 exec /usr/local/bin/supervisord -n -c /etc/supervisord.conf
